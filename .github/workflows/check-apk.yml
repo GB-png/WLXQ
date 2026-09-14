@@ -3,7 +3,6 @@ name: 检查永远的蔚蓝星球 APK
 on:
   schedule:
     - cron: "30 2 * * *"
-
   workflow_dispatch:
 
 permissions:
@@ -15,47 +14,31 @@ jobs:
     timeout-minutes: 90
 
     steps:
-
-      # ==================================================
-      # 1. Checkout
-      # ==================================================
       - name: Checkout
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
-      # ==================================================
-      # 2. Python
-      # ==================================================
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      # ==================================================
-      # 3. Python 依赖
-      # ==================================================
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # ==================================================
-      # 4. 查找 aapt2
-      # ==================================================
       - name: Setup Android Build Tools
         shell: bash
         run: |
-
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
 
           if [ -z "$ANDROID_SDK_ROOT" ]; then
             echo "ERROR: ANDROID_SDK_ROOT 未设置"
             exit 1
           fi
 
-          echo
-          echo "已安装的 Build Tools:"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+
           ls -la "$ANDROID_SDK_ROOT/build-tools/" || true
 
           AAPT2_PATH=$(find "$ANDROID_SDK_ROOT/build-tools" \
@@ -70,32 +53,15 @@ jobs:
           fi
 
           AAPT2_DIR=$(dirname "$AAPT2_PATH")
-
-          echo
-          echo "找到 aapt2:"
-          echo "$AAPT2_PATH"
-
           echo "$AAPT2_DIR" >> "$GITHUB_PATH"
 
-          echo
-          echo "aapt2 版本:"
           "$AAPT2_PATH" version
 
-      # ==================================================
-      # 5. 磁盘空间
-      # ==================================================
       - name: Check disk space
         run: |
-          echo "磁盘空间："
           df -h
-
-          echo
-          echo "工作目录："
           df -h "$GITHUB_WORKSPACE"
 
-      # ==================================================
-      # 6. 检查 APK
-      # ==================================================
       - name: Check APK
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -103,17 +69,18 @@ jobs:
         run: |
           python scripts/check_apk.py
 
-      # ==================================================
-      # 7. 保存 state.json
-      # ==================================================
+      # ------------------------------------------------------
+      # 关键：把 state.json 持久化回仓库
+      #
+      # 否则 GitHub Actions 每次都是全新的 Runner，
+      # 下一次运行拿不到上一次的 HTTP 元数据 / SHA256，
+      # 就会重复下载 APK。
+      # ------------------------------------------------------
       - name: Save state
         shell: bash
         run: |
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          echo "检查 state.json 是否发生变化..."
 
           if git diff --quiet -- state.json; then
             echo "✓ state.json 没有变化，无需提交"
