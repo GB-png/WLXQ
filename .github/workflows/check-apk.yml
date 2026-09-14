@@ -2,10 +2,8 @@ name: 检查永远的蔚蓝星球 APK
 
 on:
   schedule:
-    # 每天北京时间 10:30
     - cron: "30 2 * * *"
 
-  # 支持手动运行
   workflow_dispatch:
 
 permissions:
@@ -14,69 +12,51 @@ permissions:
 jobs:
   check-apk:
     runs-on: ubuntu-latest
-
     timeout-minutes: 90
 
     steps:
 
-      # =====================================================
-      # 1. 获取代码
-      # =====================================================
-
+      # ==================================================
+      # 1. Checkout
+      # ==================================================
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-
-      # =====================================================
+      # ==================================================
       # 2. Python
-      # =====================================================
-
+      # ==================================================
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-
-      # =====================================================
+      # ==================================================
       # 3. Python 依赖
-      # =====================================================
-
+      # ==================================================
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-
-      # =====================================================
-      # 4. Android Build Tools
-      #
-      # GitHub Runner 已经预装 Android SDK
-      # 不再使用 sdkmanager 安装
-      # =====================================================
-
+      # ==================================================
+      # 4. 查找 aapt2
+      # ==================================================
       - name: Setup Android Build Tools
         shell: bash
         run: |
 
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-
-          echo "检查 Android SDK..."
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
 
           if [ -z "$ANDROID_SDK_ROOT" ]; then
             echo "ERROR: ANDROID_SDK_ROOT 未设置"
             exit 1
           fi
 
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
-
           echo
           echo "已安装的 Build Tools:"
           ls -la "$ANDROID_SDK_ROOT/build-tools/" || true
-
-          # -------------------------------------------------
-          # 查找已经预装的 aapt2
-          # 自动选择最高版本
-          # -------------------------------------------------
 
           AAPT2_PATH=$(find "$ANDROID_SDK_ROOT/build-tools" \
             -type f \
@@ -101,11 +81,9 @@ jobs:
           echo "aapt2 版本:"
           "$AAPT2_PATH" version
 
-
-      # =====================================================
-      # 5. 检查磁盘空间
-      # =====================================================
-
+      # ==================================================
+      # 5. 磁盘空间
+      # ==================================================
       - name: Check disk space
         run: |
           echo "磁盘空间："
@@ -115,14 +93,38 @@ jobs:
           echo "工作目录："
           df -h "$GITHUB_WORKSPACE"
 
-
-      # =====================================================
+      # ==================================================
       # 6. 检查 APK
-      # =====================================================
-
+      # ==================================================
       - name: Check APK
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python scripts/check_apk.py
+
+      # ==================================================
+      # 7. 保存 state.json
+      # ==================================================
+      - name: Save state
+        shell: bash
+        run: |
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "检查 state.json 是否发生变化..."
+
+          if git diff --quiet -- state.json; then
+            echo "✓ state.json 没有变化，无需提交"
+          else
+            echo "✓ 检测到 state.json 更新"
+
+            git add state.json
+
+            git commit -m "chore: update APK check state"
+
+            git push
+
+            echo "✓ 状态已保存到 GitHub"
+          fi
