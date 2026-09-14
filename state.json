@@ -1,1 +1,21 @@
-{}
+{
+  "schema": 2,
+  "metadata": {
+    "url": "https://dlapk.chuangyuejoy.com/47/chuangyue/30/yydwlxq_gwp_528.apk",
+    "final_url": "https://dlapk.chuangyuejoy.com/47/chuangyue/30/yydwlxq_gwp_528.apk",
+    "filename": "yydwlxq_gwp_528.apk",
+    "content_length": "1162763684",
+    "etag": "\"81c2086197d19827510dfb3a4cb0a360\"",
+    "last_modified": "Thu, 10 Sep 2026 09:25:44 GMT",
+    "content_type": "application/vnd.android.package-archive"
+  },
+  "version_name": "3.0.5",
+  "version_code": "64",
+  "package": "com.yydwlxqcy02.cs",
+  "sha256": "70e7037bea47816b0d36ac09be7660a2f79dc620b2576d8d3f950731979c9480",
+  "release_tag": "v3.0.5",
+  "asset_name": "yydwlxq_v3.0.5_vc64.apk",
+  "asset_id": 562927721,
+  "asset_url": "https://github.com/GB-png/WLXQ/releases/download/v3.0.5/yydwlxq_v3.0.5_vc64.apk",
+  "updated_at": "2026-09-14 08:41:20"
+}
