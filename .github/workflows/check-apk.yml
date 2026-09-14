@@ -14,35 +14,111 @@ permissions:
 jobs:
   check-apk:
     runs-on: ubuntu-latest
+
     timeout-minutes: 90
 
     steps:
+
+      # =====================================================
+      # 1. 获取代码
+      # =====================================================
+
       - name: Checkout
         uses: actions/checkout@v6
+
+
+      # =====================================================
+      # 2. Python
+      # =====================================================
 
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
+
+      # =====================================================
+      # 3. Python 依赖
+      # =====================================================
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Setup Android Build Tools
-        run: |
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$ANDROID_SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
 
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "build-tools;35.0.0"
+      # =====================================================
+      # 4. Android Build Tools
+      #
+      # GitHub Runner 已经预装 Android SDK
+      # 不再使用 sdkmanager 安装
+      # =====================================================
+
+      - name: Setup Android Build Tools
+        shell: bash
+        run: |
+
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+          echo "检查 Android SDK..."
+
+          if [ -z "$ANDROID_SDK_ROOT" ]; then
+            echo "ERROR: ANDROID_SDK_ROOT 未设置"
+            exit 1
+          fi
+
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
 
           echo
-          echo "Android Build Tools:"
-          aapt2 version
+          echo "已安装的 Build Tools:"
+          ls -la "$ANDROID_SDK_ROOT/build-tools/" || true
+
+          # -------------------------------------------------
+          # 查找已经预装的 aapt2
+          # 自动选择最高版本
+          # -------------------------------------------------
+
+          AAPT2_PATH=$(find "$ANDROID_SDK_ROOT/build-tools" \
+            -type f \
+            -name "aapt2" \
+            | sort -V \
+            | tail -n 1)
+
+          if [ -z "$AAPT2_PATH" ]; then
+            echo "ERROR: 没有找到 aapt2"
+            exit 1
+          fi
+
+          AAPT2_DIR=$(dirname "$AAPT2_PATH")
+
+          echo
+          echo "找到 aapt2:"
+          echo "$AAPT2_PATH"
+
+          echo "$AAPT2_DIR" >> "$GITHUB_PATH"
+
+          echo
+          echo "aapt2 版本:"
+          "$AAPT2_PATH" version
+
+
+      # =====================================================
+      # 5. 检查磁盘空间
+      # =====================================================
+
+      - name: Check disk space
+        run: |
+          echo "磁盘空间："
+          df -h
+
+          echo
+          echo "工作目录："
+          df -h "$GITHUB_WORKSPACE"
+
+
+      # =====================================================
+      # 6. 检查 APK
+      # =====================================================
 
       - name: Check APK
         env:
