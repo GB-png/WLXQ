@@ -1,0 +1,58 @@
+name: Check 永远的蔚蓝星球 APK
+
+on:
+  # 每天北京时间 10:30
+  schedule:
+    - cron: "30 2 * * *"
+
+  # GitHub 页面手动执行
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+
+  check-apk:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 90
+
+    steps:
+
+      # ==================================================
+      # 1. 拉取代码
+      # ==================================================
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # ==================================================
+      # 2. Python
+      # ==================================================
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # ==================================================
+      # 3. 安装依赖
+      # ==================================================
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ==================================================
+      # 4. 检查 APK
+      # ==================================================
+
+      - name: Check APK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python scripts/check_apk.py
