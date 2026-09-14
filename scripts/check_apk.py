@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import os
 import re
 import sys
@@ -7,12 +5,12 @@ import json
 import time
 import hashlib
 import tempfile
+import subprocess
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from androguard.core.apk import APK
 
 
 # ============================================================
@@ -25,50 +23,119 @@ GITHUB_API = "https://api.github.com"
 
 REQUEST_TIMEOUT = (20, 60)
 
-# APK 大约 1GB，下载时每块 8MB
 CHUNK_SIZE = 8 * 1024 * 1024
 
-# 下载失败重试次数
 DOWNLOAD_RETRIES = 5
 
 USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Mozilla/5.0 "
+    "(Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 "
+    "(KHTML, like Gecko) "
     "Chrome/140.0 Safari/537.36"
 )
 
-
-session = requests.Session()
-
-session.headers.update({
-    "User-Agent": USER_AGENT,
-    "Accept": "*/*",
-})
+# 状态文件
+STATE_FILE = Path("state.json")
 
 
 # ============================================================
-# GitHub
+# GitHub 环境
 # ============================================================
 
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
 
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY")
+
+
 if not GITHUB_TOKEN:
-    print("ERROR: GITHUB_TOKEN 未设置")
-    sys.exit(1)
+    raise RuntimeError("未找到 GITHUB_TOKEN")
+
+if not GITHUB_REPOSITORY:
+    raise RuntimeError("未找到 GITHUB_REPOSITORY")
 
 
-REPO = os.environ.get("GITHUB_REPOSITORY")
+# ============================================================
+# HTTP Session
+# ============================================================
 
-if not REPO:
-    print("ERROR: GITHUB_REPOSITORY 未设置")
-    sys.exit(1)
+session = requests.Session()
+
+session.headers.update(
+    {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+    }
+)
 
 
-github_headers = {
-    "Accept": "application/vnd.github+json",
-    "Authorization": f"Bearer {GITHUB_TOKEN}",
-    "X-GitHub-Api-Version": "2026-03-10",
-}
+# ============================================================
+# 日志
+# ============================================================
+
+def log(message=""):
+    print(message, flush=True)
+
+
+def section(title):
+    log()
+    log("─" * 60)
+    log(f"[{title}]")
+    log("─" * 60)
+
+
+def success(message):
+    log(f"      ✓ {message}")
+
+
+def info(message):
+    log(f"      {message}")
+
+
+def warning(message):
+    log(f"      ⚠ {message}")
+
+
+def error(message):
+    log(f"      ✗ {message}")
+
+
+# ============================================================
+# GitHub API Headers
+# ============================================================
+
+def github_headers():
+    return {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "X-GitHub-Api-Version": "2026-03-10",
+    }
+
+
+# ============================================================
+# 状态文件
+# ============================================================
+
+def load_state():
+    if not STATE_FILE.exists():
+        return {}
+
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        warning("state.json 无法读取，将按首次运行处理")
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(
+            state,
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
 
 
 # ============================================================
@@ -76,79 +143,40 @@ github_headers = {
 # ============================================================
 
 def get_official_page():
-    print(f"[1] 访问官网: {OFFICIAL_URL}")
 
-    r = session.get(
+    section("官网")
+
+    info(f"访问：{OFFICIAL_URL}")
+
+    response = session.get(
         OFFICIAL_URL,
         timeout=REQUEST_TIMEOUT,
     )
 
-    r.raise_for_status()
+    response.raise_for_status()
 
-    print(f"    HTTP {r.status_code}")
-    print(f"    页面大小: {len(r.content):,} bytes")
+    success(
+        f"访问成功 HTTP {response.status_code}"
+    )
 
-    return r.text
+    return response.text
 
 
 # ============================================================
-# 获取 APK URL
+# 提取 APK 地址
 # ============================================================
 
 def extract_apk_url(html):
-    """
-    从官网页面中寻找 APK 下载地址。
 
-    第一优先级：
-        直接寻找 .apk URL
-
-    第二优先级：
-        寻找包含 dlapk.chuangyuejoy.com 的 URL
-
-    第三优先级：
-        查找所有 href / src / data-* 属性
-    """
-
-    soup = BeautifulSoup(html, "html.parser")
-
-    candidates = []
+    candidates = set()
 
     # --------------------------------------------------------
-    # 1. 所有 HTML 属性
-    # --------------------------------------------------------
-
-    for tag in soup.find_all(True):
-
-        for attr_name, attr_value in tag.attrs.items():
-
-            if isinstance(attr_value, list):
-                values = attr_value
-            else:
-                values = [attr_value]
-
-            for value in values:
-
-                if not isinstance(value, str):
-                    continue
-
-                value = value.strip()
-
-                if not value:
-                    continue
-
-                if ".apk" in value.lower():
-                    candidates.append(value)
-
-                elif "dlapk.chuangyuejoy.com" in value:
-                    candidates.append(value)
-
-    # --------------------------------------------------------
-    # 2. HTML 原始文本
+    # 从 HTML 中提取 APK URL
     # --------------------------------------------------------
 
     patterns = [
-        r'https?://[^"\']+\.apk(?:\?[^"\']*)?',
-        r'https?://dlapk\.chuangyuejoy\.com/[^"\']+',
+        r'https?://[^"\'<>\s]+\.apk(?:\?[^"\'<>\s]*)?',
+        r'//[^"\'<>\s]+\.apk(?:\?[^"\'<>\s]*)?',
     ]
 
     for pattern in patterns:
@@ -156,184 +184,321 @@ def extract_apk_url(html):
         matches = re.findall(
             pattern,
             html,
-            flags=re.IGNORECASE,
+            re.I,
         )
 
-        candidates.extend(matches)
+        for url in matches:
+
+            if url.startswith("//"):
+                url = "https:" + url
+
+            candidates.add(url)
 
     # --------------------------------------------------------
-    # 3. 清理
+    # 只保留安卓官服
+    #
+    # 目标：
+    # yydwlxq_gwp_528.apk
+    #
+    # 不要：
+    # yydwlxq_vxgwp_103.apk
     # --------------------------------------------------------
 
-    cleaned = []
+    official_android = []
 
     for url in candidates:
 
-        url = url.strip()
+        filename = os.path.basename(
+            urlparse(url).path
+        ).lower()
 
-        url = url.replace("&amp;", "&")
+        if re.fullmatch(
+            r"yydwlxq_gwp_\d+\.apk",
+            filename,
+        ):
+            official_android.append(url)
 
-        # JS 字符串里可能出现转义
-        url = url.replace("\\/", "/")
+    if not official_android:
 
-        if url.startswith("//"):
-            url = "https:" + url
-
-        if url.startswith("/"):
-            url = urljoin(OFFICIAL_URL, url)
-
-        if url.lower().startswith("http"):
-
-            if (
-                ".apk" in url.lower()
-                or "dlapk.chuangyuejoy.com" in url.lower()
-            ):
-                cleaned.append(url)
-
-    # 去重
-    result = []
-
-    for url in cleaned:
-
-        if url not in result:
-            result.append(url)
-
-    print("    找到候选 APK 地址:")
-
-    for url in result:
-        print("    ", url)
-
-    if not result:
         raise RuntimeError(
-            "没有从官网页面找到 APK 下载地址。\n"
-            "可能官网改成 JS 动态生成，需要进一步调整解析逻辑。"
+            "未找到安卓官服 APK："
+            "yydwlxq_gwp_*.apk"
         )
 
-    # 优先选择 dlapk
-    for url in result:
+    # --------------------------------------------------------
+    # 如果出现多个 gwp APK
+    # 选择数字最大的一个
+    # --------------------------------------------------------
 
-        if "dlapk.chuangyuejoy.com" in url:
-            return url
+    def get_number(url):
 
-    return result[0]
+        filename = os.path.basename(
+            urlparse(url).path
+        )
+
+        match = re.search(
+            r"yydwlxq_gwp_(\d+)\.apk",
+            filename,
+            re.I,
+        )
+
+        return int(match.group(1))
+
+    official_android.sort(
+        key=get_number,
+        reverse=True,
+    )
+
+    selected = official_android[0]
+
+    filename = os.path.basename(
+        urlparse(selected).path
+    )
+
+    success(f"安卓官服：{filename}")
+
+    return selected
 
 
 # ============================================================
-# HEAD
+# HTTP 元数据
 # ============================================================
 
 def get_remote_metadata(url):
 
-    print("\n[2] 检查 APK HTTP 信息")
-    print("    URL:", url)
+    section("远程检查")
 
-    try:
+    info("检查 APK URL / HTTP 元数据")
 
-        r = session.head(
+    response = session.head(
+        url,
+        allow_redirects=True,
+        timeout=REQUEST_TIMEOUT,
+    )
+
+    # 某些服务器 HEAD 不完善
+    # 如果 HEAD 失败，尝试 GET 0 字节范围
+    if response.status_code >= 400:
+
+        warning(
+            f"HEAD 返回 HTTP {response.status_code}，"
+            "尝试 Range 请求"
+        )
+
+        response = session.get(
             url,
+            headers={
+                "Range": "bytes=0-0",
+            },
+            stream=True,
             allow_redirects=True,
             timeout=REQUEST_TIMEOUT,
         )
 
-        print("    HTTP:", r.status_code)
-        print("    Final URL:", r.url)
+    response.raise_for_status()
 
-        return {
-            "url": r.url,
-            "etag": r.headers.get("ETag"),
-            "last_modified": r.headers.get("Last-Modified"),
-            "content_length": r.headers.get("Content-Length"),
-            "content_type": r.headers.get("Content-Type"),
-        }
+    final_url = response.url
 
-    except Exception as e:
+    headers = response.headers
 
-        print("    HEAD 请求失败:", e)
+    content_length = headers.get(
+        "Content-Length",
+        "",
+    )
 
-        return {
-            "url": url,
-            "etag": None,
-            "last_modified": None,
-            "content_length": None,
-            "content_type": None,
-        }
+    etag = headers.get(
+        "ETag",
+        "",
+    )
+
+    last_modified = headers.get(
+        "Last-Modified",
+        "",
+    )
+
+    content_type = headers.get(
+        "Content-Type",
+        "",
+    )
+
+    filename = os.path.basename(
+        urlparse(final_url).path
+    )
+
+    log()
+    info(f"文件：{filename}")
+
+    if content_length:
+
+        try:
+            size_mb = int(content_length) / 1024 / 1024
+
+            info(
+                f"大小：{size_mb:.1f} MB"
+            )
+
+        except ValueError:
+
+            info(
+                f"大小：{content_length}"
+            )
+
+    else:
+
+        info("大小：服务器未提供")
+
+    if etag:
+        info(f"ETag：{etag}")
+    else:
+        info("ETag：无")
+
+    if last_modified:
+        info(
+            f"Last-Modified：{last_modified}"
+        )
+    else:
+        info("Last-Modified：无")
+
+    return {
+        "url": url,
+        "final_url": final_url,
+        "filename": filename,
+        "content_length": content_length,
+        "etag": etag,
+        "last_modified": last_modified,
+        "content_type": content_type,
+    }
 
 
 # ============================================================
-# GitHub Release
+# 判断远程 APK 是否发生变化
 # ============================================================
 
-def release_exists(version_name):
+def metadata_changed(current, previous):
 
-    tag = f"v{version_name}"
-
-    url = (
-        f"{GITHUB_API}/repos/{REPO}/releases/tags/"
-        f"{tag}"
-    )
-
-    r = requests.get(
-        url,
-        headers=github_headers,
-        timeout=REQUEST_TIMEOUT,
-    )
-
-    if r.status_code == 200:
+    if not previous:
         return True
 
-    if r.status_code == 404:
-        return False
+    # URL 变化
+    if current.get("final_url") != previous.get("final_url"):
+        return True
 
-    r.raise_for_status()
+    # 文件大小变化
+    if (
+        current.get("content_length")
+        and previous.get("content_length")
+        and current.get("content_length")
+        != previous.get("content_length")
+    ):
+        return True
+
+    # ETag
+    if (
+        current.get("etag")
+        and previous.get("etag")
+        and current.get("etag")
+        != previous.get("etag")
+    ):
+        return True
+
+    # Last-Modified
+    if (
+        current.get("last_modified")
+        and previous.get("last_modified")
+        and current.get("last_modified")
+        != previous.get("last_modified")
+    ):
+        return True
+
+    # 如果服务器没有提供任何可靠校验字段
+    # 为安全起见，认为可能发生变化
+    has_reliable_metadata = any(
+        [
+            current.get("content_length"),
+            current.get("etag"),
+            current.get("last_modified"),
+        ]
+    )
+
+    if not has_reliable_metadata:
+        return True
 
     return False
 
 
 # ============================================================
-# 获取全部 Release
+# GitHub Releases
 # ============================================================
 
 def get_existing_versions():
 
-    print("\n[3] 获取 GitHub Releases")
+    section("历史版本")
 
-    versions = set()
+    url = (
+        f"{GITHUB_API}/repos/"
+        f"{GITHUB_REPOSITORY}/releases"
+    )
+
+    releases = []
 
     page = 1
 
     while True:
 
-        url = (
-            f"{GITHUB_API}/repos/{REPO}/releases"
-            f"?per_page=100&page={page}"
-        )
-
-        r = requests.get(
+        response = session.get(
             url,
-            headers=github_headers,
+            headers=github_headers(),
+            params={
+                "per_page": 100,
+                "page": page,
+            },
             timeout=REQUEST_TIMEOUT,
         )
 
-        r.raise_for_status()
+        response.raise_for_status()
 
-        releases = r.json()
+        data = response.json()
 
-        if not releases:
+        if not data:
             break
 
-        for release in releases:
+        releases.extend(data)
 
-            tag = release.get("tag_name", "")
-
-            if tag.startswith("v"):
-                versions.add(tag[1:])
-
-        if len(releases) < 100:
+        if len(data) < 100:
             break
 
         page += 1
 
-    print("    已存在版本:", sorted(versions))
+    versions = []
+
+    for release in releases:
+
+        tag = release.get("tag_name", "")
+
+        if tag.startswith("v"):
+            versions.append(
+                tag[1:]
+            )
+
+    versions.sort(
+        reverse=True
+    )
+
+    if versions:
+
+        success(
+            "已归档版本："
+            + "、".join(versions[:10])
+        )
+
+        if len(versions) > 10:
+            info(
+                f"共 {len(versions)} 个版本"
+            )
+
+    else:
+
+        info("暂无历史版本")
 
     return versions
 
@@ -344,9 +509,10 @@ def get_existing_versions():
 
 def download_apk(url, output_path):
 
-    print("\n[4] 开始下载 APK")
+    section("下载")
 
-    print("    URL:", url)
+    info("发现 APK 发生变化")
+    info(f"地址：{url}")
 
     for attempt in range(
         1,
@@ -355,130 +521,120 @@ def download_apk(url, output_path):
 
         try:
 
-            print(
-                f"    第 {attempt}/{DOWNLOAD_RETRIES} 次尝试"
+            info(
+                f"下载尝试：{attempt}/{DOWNLOAD_RETRIES}"
             )
 
-            with session.get(
+            response = session.get(
                 url,
                 stream=True,
-                timeout=(30, 120),
-            ) as r:
+                timeout=REQUEST_TIMEOUT,
+            )
 
-                r.raise_for_status()
+            response.raise_for_status()
 
-                total = int(
-                    r.headers.get(
-                        "Content-Length",
-                        "0"
-                    )
-                )
+            total = response.headers.get(
+                "Content-Length"
+            )
 
-                downloaded = 0
+            total = (
+                int(total)
+                if total
+                else None
+            )
 
-                with open(
-                    output_path,
-                    "wb",
-                ) as f:
+            downloaded = 0
 
-                    last_report = time.time()
+            last_percent = -1
 
-                    for chunk in r.iter_content(
-                        chunk_size=CHUNK_SIZE
-                    ):
+            with open(
+                output_path,
+                "wb",
+            ) as f:
 
-                        if not chunk:
-                            continue
+                for chunk in response.iter_content(
+                    chunk_size=CHUNK_SIZE
+                ):
 
-                        f.write(chunk)
+                    if not chunk:
+                        continue
 
-                        downloaded += len(chunk)
+                    f.write(chunk)
 
-                        now = time.time()
+                    downloaded += len(chunk)
 
-                        if now - last_report >= 5:
+                    if total:
 
-                            if total:
+                        percent = int(
+                            downloaded
+                            * 100
+                            / total
+                        )
 
-                                percent = (
-                                    downloaded
-                                    / total
-                                    * 100
-                                )
+                        # 每 10% 输出一次
+                        if (
+                            percent // 10
+                            > last_percent // 10
+                        ):
 
-                                print(
-                                    f"    "
-                                    f"{downloaded / 1024 / 1024:.0f} MB "
-                                    f"/ "
-                                    f"{total / 1024 / 1024:.0f} MB "
-                                    f"({percent:.1f}%)"
-                                )
+                            last_percent = percent
 
-                            else:
+                            downloaded_gb = (
+                                downloaded
+                                / 1024
+                                / 1024
+                                / 1024
+                            )
 
-                                print(
-                                    f"    "
-                                    f"{downloaded / 1024 / 1024:.0f} MB"
-                                )
+                            total_gb = (
+                                total
+                                / 1024
+                                / 1024
+                                / 1024
+                            )
 
-                            last_report = now
+                            info(
+                                f"{percent:3d}%  "
+                                f"{downloaded_gb:.2f} GB"
+                                f" / "
+                                f"{total_gb:.2f} GB"
+                            )
 
-            print(
-                f"    下载完成: "
-                f"{downloaded / 1024 / 1024:.1f} MB"
+            size = (
+                os.path.getsize(output_path)
+            )
+
+            size_gb = (
+                size
+                / 1024
+                / 1024
+                / 1024
+            )
+
+            success(
+                f"下载完成：{size_gb:.2f} GB"
             )
 
             return
 
         except Exception as e:
 
-            print(
-                f"    下载失败: {e}"
+            warning(
+                f"下载失败：{e}"
             )
 
             if attempt < DOWNLOAD_RETRIES:
 
-                print("    10 秒后重试...")
+                info("等待 5 秒后重试")
 
-                time.sleep(10)
+                time.sleep(5)
 
             else:
 
-                raise
-
-
-# ============================================================
-# APK 版本
-# ============================================================
-
-def get_apk_info(apk_path):
-
-    print("\n[5] 解析 APK")
-
-    print("    文件:", apk_path)
-
-    apk = APK(apk_path)
-
-    package_name = apk.get_package()
-
-    version_name = apk.get_androidversion_name()
-
-    version_code = apk.get_androidversion_code()
-
-    print("    package:", package_name)
-    print("    versionName:", version_name)
-    print("    versionCode:", version_code)
-
-    if not version_name:
-        raise RuntimeError(
-            "APK 没有读取到 versionName"
-        )
-
-    return {
-        "package": package_name,
-        "version_name": str(version_name),
-        "version_code": str(version_code),
-    }
+                raise RuntimeError(
+                    "APK 下载失败，"
+                    f"已重试 {DOWNLOAD_RETRIES} 次"
+                )
 
 
 # ============================================================
@@ -487,7 +643,9 @@ def get_apk_info(apk_path):
 
 def calculate_sha256(path):
 
-    print("\n[6] 计算 SHA256")
+    section("校验")
+
+    info("计算 SHA256")
 
     sha256 = hashlib.sha256()
 
@@ -498,22 +656,125 @@ def calculate_sha256(path):
 
         while True:
 
-            data = f.read(CHUNK_SIZE)
+            chunk = f.read(
+                CHUNK_SIZE
+            )
 
-            if not data:
+            if not chunk:
                 break
 
-            sha256.update(data)
+            sha256.update(chunk)
 
-    digest = sha256.hexdigest()
+    result = sha256.hexdigest()
 
-    print("    SHA256:", digest)
+    success(result)
 
-    return digest
+    return result
 
 
 # ============================================================
-# 创建 Release
+# APK 信息
+# ============================================================
+
+def get_apk_info(apk_path):
+
+    section("解析 APK")
+
+    info(f"文件：{apk_path}")
+
+    try:
+
+        result = subprocess.run(
+            [
+                "aapt2",
+                "dump",
+                "badging",
+                apk_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=300,
+        )
+
+    except subprocess.TimeoutExpired:
+
+        raise RuntimeError(
+            "aapt2 解析 APK 超时"
+        )
+
+    if result.returncode != 0:
+
+        error("aapt2 解析失败")
+
+        if result.stderr:
+
+            log(result.stderr)
+
+        raise RuntimeError(
+            "无法解析 APK"
+        )
+
+    output = result.stdout
+
+    package_match = re.search(
+        r"package:.*?name='([^']+)'",
+        output,
+    )
+
+    version_code_match = re.search(
+        r"versionCode='([^']+)'",
+        output,
+    )
+
+    version_name_match = re.search(
+        r"versionName='([^']+)'",
+        output,
+    )
+
+    if not version_name_match:
+
+        raise RuntimeError(
+            "APK 中没有找到 versionName"
+        )
+
+    package_name = (
+        package_match.group(1)
+        if package_match
+        else ""
+    )
+
+    version_code = (
+        version_code_match.group(1)
+        if version_code_match
+        else ""
+    )
+
+    version_name = (
+        version_name_match.group(1)
+    )
+
+    success(
+        f"版本：{version_name}"
+    )
+
+    info(
+        f"VersionCode：{version_code}"
+    )
+
+    info(
+        f"Package：{package_name}"
+    )
+
+    return {
+        "package": package_name,
+        "version_name": version_name,
+        "version_code": version_code,
+    }
+
+
+# ============================================================
+# 创建 GitHub Release
 # ============================================================
 
 def create_release(
@@ -524,69 +785,74 @@ def create_release(
     apk_url,
 ):
 
+    section("发布")
+
     tag = f"v{version_name}"
 
-    print("\n[7] 创建 GitHub Release")
+    release_name = (
+        f"永远的蔚蓝星球 {version_name}"
+    )
 
-    print("    Tag:", tag)
+    info(f"Tag：{tag}")
+    info(f"标题：{release_name}")
 
-    body = f"""# 永远的蔚蓝星球 {version_name}
+    body = f"""## 永远的蔚蓝星球
 
-自动从官方网站检测并下载。
+### APK 信息
 
-## APK
+- 版本：{version_name}
+- VersionCode：{version_code}
+- Package：{apk_path}
+- 官方下载地址：{apk_url}
 
-- versionName: `{version_name}`
-- versionCode: `{version_code}`
-- SHA256: `{sha256}`
-- 官方下载地址: `{apk_url}`
+### 文件校验
 
-## 来源
+SHA256：
 
-官方网站：
+`{sha256}`
 
-{OFFICIAL_URL}
-
-本 Release 由 GitHub Actions 自动创建。
+> 本文件由 GitHub Actions 自动从官方网站归档。
 """
 
-    create_url = (
-        f"{GITHUB_API}/repos/{REPO}/releases"
+    url = (
+        f"{GITHUB_API}/repos/"
+        f"{GITHUB_REPOSITORY}/releases"
     )
 
     payload = {
         "tag_name": tag,
-        "target_commitish": "main",
-        "name": f"永远的蔚蓝星球 {version_name}",
+        "name": release_name,
         "body": body,
         "draft": False,
         "prerelease": False,
     }
 
-    r = requests.post(
-        create_url,
-        headers=github_headers,
+    response = session.post(
+        url,
+        headers=github_headers(),
         json=payload,
         timeout=REQUEST_TIMEOUT,
     )
 
-    if r.status_code not in (201,):
+    # Release 已经存在
+    if response.status_code == 422:
 
-        print(
-            "GitHub 创建 Release 失败:"
+        warning(
+            f"Release {tag} 已存在"
         )
 
-        print(r.text)
+        response = session.get(
+            f"{url}/tags/{tag}",
+            headers=github_headers(),
+            timeout=REQUEST_TIMEOUT,
+        )
 
-        r.raise_for_status()
+    response.raise_for_status()
 
-    release = r.json()
+    release = response.json()
 
-    release_id = release["id"]
-
-    print(
-        "    Release ID:",
-        release_id,
+    success(
+        f"Release 创建/获取成功：{tag}"
     )
 
     return release
@@ -602,45 +868,33 @@ def upload_asset(
     asset_name,
 ):
 
-    print("\n[8] 上传 APK 到 Release")
+    section("上传")
 
-    release_id = release["id"]
+    info(f"文件：{asset_name}")
 
-    upload_url = release["upload_url"]
+    upload_url = release[
+        "upload_url"
+    ]
 
+    # 去掉 {?name,label} 模板
     upload_url = upload_url.split(
-        "{",
-        1
+        "{"
     )[0]
 
-    upload_url += (
-        "?name="
-        + requests.utils.quote(
-            asset_name
-        )
-    )
-
     headers = {
-        "Accept":
-            "application/vnd.github+json",
-
-        "Authorization":
-            f"Bearer {GITHUB_TOKEN}",
-
-        "X-GitHub-Api-Version":
-            "2026-03-10",
-
-        "Content-Type":
-            "application/vnd.android.package-archive",
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Content-Type": "application/vnd.android.package-archive",
+        "X-GitHub-Api-Version": "2026-03-10",
     }
 
     file_size = os.path.getsize(
         apk_path
     )
 
-    print(
-        f"    文件大小: "
-        f"{file_size / 1024 / 1024:.1f} MB"
+    info(
+        f"大小："
+        f"{file_size / 1024 / 1024 / 1024:.2f} GB"
     )
 
     with open(
@@ -648,52 +902,43 @@ def upload_asset(
         "rb",
     ) as f:
 
-        r = requests.post(
+        response = session.post(
             upload_url,
             headers=headers,
+            params={
+                "name": asset_name,
+            },
             data=f,
-            timeout=(60, 600),
+            timeout=(30, 600),
         )
 
-    if r.status_code not in (201,):
+    if response.status_code >= 400:
 
-        print(
-            "上传失败:"
+        error(
+            f"上传失败 HTTP {response.status_code}"
         )
 
-        print(r.text)
+        error(response.text)
 
-        r.raise_for_status()
-
-    asset = r.json()
-
-    print(
-        "    上传成功:"
-    )
-
-    print(
-        "    ",
-        asset.get(
-            "browser_download_url"
+        raise RuntimeError(
+            "GitHub Release Asset 上传失败"
         )
-    )
 
-    return asset
+    success("APK 上传完成")
 
 
 # ============================================================
-# 主程序
+# 主流程
 # ============================================================
 
 def main():
 
-    print("=" * 70)
+    start_time = time.time()
 
-    print(
-        "永远的蔚蓝星球 APK 自动更新"
-    )
-
-    print("=" * 70)
+    log()
+    log("=" * 60)
+    log(" 永远的蔚蓝星球 APK 自动检查")
+    log("=" * 60)
 
     # --------------------------------------------------------
     # 1. 官网
@@ -701,22 +946,16 @@ def main():
 
     html = get_official_page()
 
-    # --------------------------------------------------------
-    # 2. APK 地址
-    # --------------------------------------------------------
-
     apk_url = extract_apk_url(
         html
     )
 
-    print(
-        "\n当前 APK URL:"
+    filename = os.path.basename(
+        urlparse(apk_url).path
     )
 
-    print(apk_url)
-
     # --------------------------------------------------------
-    # 3. HTTP 信息
+    # 2. HTTP 元数据
     # --------------------------------------------------------
 
     metadata = get_remote_metadata(
@@ -724,143 +963,252 @@ def main():
     )
 
     # --------------------------------------------------------
-    # 4. 目前 Release
+    # 3. 读取上次状态
     # --------------------------------------------------------
 
-    existing_versions = (
-        get_existing_versions()
+    state = load_state()
+
+    previous_metadata = state.get(
+        "metadata",
+        {}
     )
 
     # --------------------------------------------------------
-    # 临时目录
+    # 4. 判断是否变化
     # --------------------------------------------------------
 
-    with tempfile.TemporaryDirectory() as temp:
+    changed = metadata_changed(
+        metadata,
+        previous_metadata,
+    )
+
+    if not changed:
+
+        section("检查结果")
+
+        success(
+            "APK 未发生变化"
+        )
+
+        info(
+            f"当前文件：{filename}"
+        )
+
+        if state.get("version_name"):
+
+            info(
+                f"当前版本："
+                f"{state['version_name']}"
+            )
+
+        info(
+            "无需下载，无需上传"
+        )
+
+        elapsed = (
+            time.time() - start_time
+        )
+
+        log()
+        log("=" * 60)
+        log(
+            f" ✓ 检查完成，耗时 {elapsed:.1f} 秒"
+        )
+        log("=" * 60)
+
+        return
+
+    # --------------------------------------------------------
+    # 5. 检测到变化
+    # --------------------------------------------------------
+
+    section("检查结果")
+
+    log("      ★ 检测到 APK 发生变化")
+
+    if previous_metadata:
+
+        old_filename = previous_metadata.get(
+            "filename",
+            "未知",
+        )
+
+        info(
+            f"旧文件：{old_filename}"
+        )
+
+    info(
+        f"新文件：{filename}"
+    )
+
+    # --------------------------------------------------------
+    # 6. 获取历史 Release
+    # --------------------------------------------------------
+
+    versions = get_existing_versions()
+
+    # --------------------------------------------------------
+    # 7. 下载
+    # --------------------------------------------------------
+
+    with tempfile.TemporaryDirectory() as temp_dir:
 
         apk_path = os.path.join(
-            temp,
-            "source.apk"
+            temp_dir,
+            "source.apk",
         )
-
-        # ----------------------------------------------------
-        # 5. 下载
-        # ----------------------------------------------------
 
         download_apk(
-            metadata["url"],
-            apk_path
+            metadata["final_url"],
+            apk_path,
         )
 
         # ----------------------------------------------------
-        # 6. APK 信息
+        # 8. 解析 APK
         # ----------------------------------------------------
 
         apk_info = get_apk_info(
             apk_path
         )
 
-        version_name = (
-            apk_info["version_name"]
-        )
+        version_name = apk_info[
+            "version_name"
+        ]
 
-        version_code = (
-            apk_info["version_code"]
-        )
-
-        print(
-            "\n检测到版本:"
-        )
-
-        print(
-            f"versionName = {version_name}"
-        )
-
-        print(
-            f"versionCode = {version_code}"
-        )
+        version_code = apk_info[
+            "version_code"
+        ]
 
         # ----------------------------------------------------
-        # 7. 判断是否已经存在
+        # 9. 判断 Release 是否已经存在
         # ----------------------------------------------------
 
-        if version_name in existing_versions:
+        tag = f"v{version_name}"
 
-            print(
-                "\n这个版本已经存在于 GitHub Release。"
+        if version_name in versions:
+
+            section("版本结果")
+
+            warning(
+                f"版本 {version_name} 已存在"
             )
 
-            print(
-                f"v{version_name}"
+            info(
+                "不会重复创建 Release"
             )
 
-            print(
-                "不重复上传。"
+            # 即使 Release 已存在，
+            # 也更新状态，避免以后每天重复下载
+            state = {
+                "metadata": metadata,
+                "version_name": version_name,
+                "version_code": version_code,
+                "updated_at": time.strftime(
+                    "%Y-%m-%d %H:%M:%S",
+                    time.gmtime(),
+                ),
+            }
+
+            save_state(state)
+
+            success(
+                "状态已更新"
             )
 
-            return
+        else:
 
-        # ----------------------------------------------------
-        # 8. SHA256
-        # ----------------------------------------------------
+            # ------------------------------------------------
+            # 10. SHA256
+            # ------------------------------------------------
 
-        sha256 = calculate_sha256(
-            apk_path
-        )
+            sha256 = calculate_sha256(
+                apk_path
+            )
 
-        # ----------------------------------------------------
-        # 9. APK 文件名
-        # ----------------------------------------------------
+            # ------------------------------------------------
+            # 11. 创建 Release
+            # ------------------------------------------------
 
-        safe_version = re.sub(
-            r"[^0-9A-Za-z._-]",
-            "_",
-            version_name
-        )
+            release = create_release(
+                version_name,
+                version_code,
+                filename,
+                sha256,
+                metadata["final_url"],
+            )
 
-        asset_name = (
-            f"永远的蔚蓝星球_"
-            f"v{safe_version}_"
-            f"vc{version_code}.apk"
-        )
+            # ------------------------------------------------
+            # 12. 上传
+            # ------------------------------------------------
 
-        # ----------------------------------------------------
-        # 10. 创建 Release
-        # ----------------------------------------------------
+            asset_name = (
+                f"yydwlxq_v"
+                f"{version_name}_vc"
+                f"{version_code}.apk"
+            )
 
-        release = create_release(
-            version_name,
-            version_code,
-            apk_path,
-            sha256,
-            metadata["url"],
-        )
+            upload_asset(
+                release,
+                apk_path,
+                asset_name,
+            )
 
-        # ----------------------------------------------------
-        # 11. 上传
-        # ----------------------------------------------------
+            # ------------------------------------------------
+            # 13. 保存状态
+            # ------------------------------------------------
 
-        upload_asset(
-            release,
-            apk_path,
-            asset_name,
-        )
+            state = {
+                "metadata": metadata,
+                "version_name": version_name,
+                "version_code": version_code,
+                "sha256": sha256,
+                "release_tag": tag,
+                "updated_at": time.strftime(
+                    "%Y-%m-%d %H:%M:%S",
+                    time.gmtime(),
+                ),
+            }
 
-        print("\n" + "=" * 70)
+            save_state(state)
 
-        print(
-            "新版本发布成功！"
-        )
+            # ------------------------------------------------
+            # 14. 完成
+            # ------------------------------------------------
 
-        print(
-            f"版本: v{version_name}"
-        )
+            section("完成")
 
-        print(
-            f"文件: {asset_name}"
-        )
+            success(
+                f"永远的蔚蓝星球 {version_name}"
+                " 已成功归档"
+            )
 
-        print("=" * 70)
+            info(
+                f"Release：{tag}"
+            )
 
+            info(
+                f"Asset：{asset_name}"
+            )
+
+    # --------------------------------------------------------
+    # 总结
+    # --------------------------------------------------------
+
+    elapsed = (
+        time.time() - start_time
+    )
+
+    log()
+    log("=" * 60)
+    log(
+        f" ✓ 更新完成，耗时 {elapsed:.1f} 秒"
+    )
+    log("=" * 60)
+
+
+# ============================================================
+# 程序入口
+# ============================================================
 
 if __name__ == "__main__":
 
@@ -870,7 +1218,10 @@ if __name__ == "__main__":
 
     except Exception as e:
 
-        print("\n程序执行失败:")
-        print(str(e))
+        log()
+        log("=" * 60)
+        error("本次检查失败")
+        error(str(e))
+        log("=" * 60)
 
         sys.exit(1)
